@@ -9,6 +9,10 @@ target/
 .DS_Store
 coverage/
 .turbo/
+*.db
+*.db-journal
+*.mv.db
+*.trace.db
 data/*.db
 data/*.db-journal
 data/*.mv.db
