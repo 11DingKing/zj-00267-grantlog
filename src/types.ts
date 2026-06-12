@@ -1,7 +1,7 @@
-export type ProjectStatus = 'in_research' | 'pending_review' | 'completed';
+export type ProjectStatus = "in_research" | "pending_review" | "completed";
 
-export const BudgetCategories = ['设备', '材料', '测试化验', '劳务'] as const;
-export type BudgetCategory = typeof BudgetCategories[number];
+export const BudgetCategories = ["设备", "材料", "测试化验", "劳务"] as const;
+export type BudgetCategory = (typeof BudgetCategories)[number];
 
 export interface Project {
   id: number;
@@ -92,6 +92,45 @@ export interface CreateExpenseRequest {
   amount: number;
   description?: string;
   expense_date: string;
+}
+
+export type BudgetAdjustmentStatus = "pending" | "approved" | "rejected";
+export type AdjustmentDirection = "decrease" | "increase";
+
+export interface BudgetAdjustment {
+  id: number;
+  reason: string;
+  status: BudgetAdjustmentStatus;
+  applicant: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BudgetAdjustmentItem {
+  id: number;
+  adjustment_id: number;
+  topic_id: number;
+  category: BudgetCategory;
+  direction: AdjustmentDirection;
+  amount: number;
+  budget_before: number;
+  budget_after: number;
+  created_at: string;
+}
+
+export interface BudgetAdjustmentDetail extends BudgetAdjustment {
+  items: BudgetAdjustmentItem[];
+}
+
+export interface CreateAdjustmentRequest {
+  reason: string;
+  applicant: string;
+  items: Array<{
+    topic_id: number;
+    category: BudgetCategory;
+    direction: AdjustmentDirection;
+    amount: number;
+  }>;
 }
 
 export interface StatsByFundingSource {
