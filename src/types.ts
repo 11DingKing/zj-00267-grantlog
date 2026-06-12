@@ -50,6 +50,7 @@ export interface Expense {
 export interface ProjectDetail extends Project {
   topics: TopicDetail[];
   total_spent: number;
+  allocated_budget: number;
   budget_execution_rate: number;
 }
 
@@ -72,6 +73,7 @@ export interface CreateProjectRequest {
   principal_investigator: string;
   start_year: number;
   end_year: number;
+  total_budget: number;
 }
 
 export interface CreateTopicRequest {

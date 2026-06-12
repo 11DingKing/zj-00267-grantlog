@@ -7,6 +7,7 @@ interface SeedProject {
   start_year: number;
   end_year: number;
   status: string;
+  total_budget: number;
   topics: SeedTopic[];
 }
 
@@ -33,6 +34,7 @@ const seedData: SeedProject[] = [
     start_year: 2023,
     end_year: 2026,
     status: "in_research",
+    total_budget: 1500000,
     topics: [
       {
         name: "医学影像数据预处理与增强技术",
@@ -154,6 +156,7 @@ const seedData: SeedProject[] = [
     start_year: 2024,
     end_year: 2026,
     status: "in_research",
+    total_budget: 1200000,
     topics: [
       {
         name: "二维材料的可控制备方法研究",
@@ -227,6 +230,7 @@ const seedData: SeedProject[] = [
     start_year: 2023,
     end_year: 2025,
     status: "in_research",
+    total_budget: 1500000,
     topics: [
       {
         name: "多源交通数据融合与特征提取",
@@ -340,6 +344,7 @@ const seedData: SeedProject[] = [
     start_year: 2022,
     end_year: 2025,
     status: "in_research",
+    total_budget: 1000000,
     topics: [
       {
         name: "脑电信号采集与预处理技术",
@@ -420,6 +425,7 @@ const seedData: SeedProject[] = [
     start_year: 2023,
     end_year: 2025,
     status: "in_research",
+    total_budget: 1500000,
     topics: [
       {
         name: "低功耗农业物联网节点研发",
@@ -499,8 +505,8 @@ async function seed() {
     console.log(`插入项目: ${projectData.name}`);
 
     const projectResult = await runQuery<any>(
-      `INSERT INTO projects (name, funding_source, principal_investigator, start_year, end_year, status)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO projects (name, funding_source, principal_investigator, start_year, end_year, status, total_budget)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         projectData.name,
         projectData.funding_source,
@@ -508,11 +514,11 @@ async function seed() {
         projectData.start_year,
         projectData.end_year,
         projectData.status,
+        projectData.total_budget,
       ],
     );
 
     const projectId = projectResult.lastID;
-    let projectTotalBudget = 0;
 
     for (const topicData of projectData.topics) {
       console.log(`  插入课题: ${topicData.name}`);
@@ -539,7 +545,6 @@ async function seed() {
           [topicId, budgetData.category, budgetData.budget_amount],
         );
         budgetMap[budgetData.category] = budgetResult.lastID;
-        projectTotalBudget += budgetData.budget_amount;
       }
 
       for (const expenseData of topicData.expenses) {
@@ -560,11 +565,6 @@ async function seed() {
         }
       }
     }
-
-    await runQuery("UPDATE projects SET total_budget = ? WHERE id = ?", [
-      projectTotalBudget,
-      projectId,
-    ]);
   }
 
   console.log("\n初始化数据插入完成！");

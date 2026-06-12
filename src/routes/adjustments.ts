@@ -14,6 +14,19 @@ import {
 
 const router = Router();
 
+const getProjectAllocatedBudget = async (
+  projectId: number,
+): Promise<number> => {
+  const result = await getQuery<any>(
+    `SELECT COALESCE(SUM(b.budget_amount), 0) as total
+     FROM budgets b
+     INNER JOIN topics t ON b.topic_id = t.id
+     WHERE t.project_id = ?`,
+    [projectId],
+  );
+  return result?.total || 0;
+};
+
 const getAdjustmentWithItems = async (
   adjustmentId: number,
 ): Promise<BudgetAdjustmentDetail | undefined> => {
@@ -123,11 +136,9 @@ router.post("/", async (req: Request, res: Response) => {
       }
 
       if (item.direction !== "decrease" && item.direction !== "increase") {
-        return res
-          .status(400)
-          .json({
-            error: `无效的调剂方向: ${item.direction}，必须为 decrease 或 increase`,
-          });
+        return res.status(400).json({
+          error: `无效的调剂方向: ${item.direction}，必须为 decrease 或 increase`,
+        });
       }
 
       const topic = await getQuery<Topic>("SELECT * FROM topics WHERE id = ?", [
@@ -144,11 +155,9 @@ router.post("/", async (req: Request, res: Response) => {
         [topic.project_id],
       );
       if (project && project.status !== "in_research") {
-        return res
-          .status(400)
-          .json({
-            error: `课题"${topic.name}"所属项目不在在研状态，无法发起调剂`,
-          });
+        return res.status(400).json({
+          error: `课题"${topic.name}"所属项目不在在研状态，无法发起调剂`,
+        });
       }
 
       const budget = await getQuery<any>(
@@ -246,11 +255,9 @@ router.post("/:id/approve", async (req: Request, res: Response) => {
     }
 
     if (adjustment.status !== "pending") {
-      return res
-        .status(400)
-        .json({
-          error: `调剂申请当前状态为"${adjustment.status}"，只有待审批状态才能审批`,
-        });
+      return res.status(400).json({
+        error: `调剂申请当前状态为"${adjustment.status}"，只有待审批状态才能审批`,
+      });
     }
 
     const items = await allQuery<BudgetAdjustmentItem>(
@@ -322,6 +329,28 @@ router.post("/:id/approve", async (req: Request, res: Response) => {
       }
     }
 
+    for (const projectId of affectedProjectIds) {
+      const project = await getQuery<Project>(
+        "SELECT * FROM projects WHERE id = ?",
+        [projectId],
+      );
+      if (project) {
+        const allocatedAfterAdjustment =
+          await getProjectAllocatedBudget(projectId);
+        if (allocatedAfterAdjustment > project.total_budget) {
+          return res.status(400).json({
+            error: `调剂后项目"${project.name}"的课题分配总额将超过项目总经费，审批拒绝`,
+            details: {
+              project_id: projectId,
+              project_total_budget: project.total_budget,
+              allocated_after_adjustment: allocatedAfterAdjustment,
+              overrun: allocatedAfterAdjustment - project.total_budget,
+            },
+          });
+        }
+      }
+    }
+
     for (const item of items) {
       const currentBudget = await getQuery<any>(
         "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
@@ -349,20 +378,6 @@ router.post("/:id/approve", async (req: Request, res: Response) => {
       [adjustmentId],
     );
 
-    for (const projectId of affectedProjectIds) {
-      const result = await getQuery<any>(
-        `SELECT COALESCE(SUM(b.budget_amount), 0) as total
-         FROM budgets b
-         INNER JOIN topics t ON b.topic_id = t.id
-         WHERE t.project_id = ?`,
-        [projectId],
-      );
-      await runQuery(
-        "UPDATE projects SET total_budget = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        [result?.total || 0, projectId],
-      );
-    }
-
     const updatedAdjustment = await getAdjustmentWithItems(adjustmentId);
     res.json(updatedAdjustment);
   } catch (err) {
@@ -386,11 +401,9 @@ router.post("/:id/reject", async (req: Request, res: Response) => {
     }
 
     if (adjustment.status !== "pending") {
-      return res
-        .status(400)
-        .json({
-          error: `调剂申请当前状态为"${adjustment.status}"，只有待审批状态才能驳回`,
-        });
+      return res.status(400).json({
+        error: `调剂申请当前状态为"${adjustment.status}"，只有待审批状态才能驳回`,
+      });
     }
 
     await runQuery(
