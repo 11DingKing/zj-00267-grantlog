@@ -66,7 +66,14 @@ router.post("/", async (req: Request, res: Response) => {
     const { topic_id, category, amount, description, expense_date } =
       req.body as CreateExpenseRequest;
 
-    if (!topic_id || !category || !amount || !expense_date) {
+    if (
+      topic_id === undefined ||
+      topic_id === null ||
+      !category ||
+      amount === undefined ||
+      amount === null ||
+      !expense_date
+    ) {
       return res.status(400).json({ error: "缺少必要参数" });
     }
 

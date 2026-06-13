@@ -1,7 +1,11 @@
 import sqlite3 from "sqlite3";
 import { resolve } from "path";
 
-const dbPath = resolve(__dirname, "..", "grantlog.db");
+const dbPath = resolve(
+  __dirname,
+  "..",
+  process.env.GRANTLOG_DB_NAME || "grantlog.db",
+);
 
 export const db = new sqlite3.Database(dbPath, (err) => {
   if (err) {

@@ -8,7 +8,7 @@ import statsRouter from "./routes/stats";
 import adjustmentsRouter from "./routes/adjustments";
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = parseInt(process.env.PORT || "3000", 10);
 
 app.use(cors());
 app.use(express.json());
@@ -32,31 +32,15 @@ app.use((req: Request, res: Response) => {
   res.status(404).json({ error: "接口不存在" });
 });
 
-async function start() {
+export async function startServer(port: number = PORT): Promise<void> {
   try {
     await initDatabase();
     console.log("数据库初始化完成");
 
-    app.listen(PORT, () => {
+    app.listen(port, () => {
       console.log(`\n🚀 科研项目管理后端服务已启动`);
-      console.log(`📍 服务地址: http://localhost:${PORT}`);
-      console.log(`📊 健康检查: http://localhost:${PORT}/api/health`);
-      console.log(`\n📋 API 文档:`);
-      console.log(`  项目管理:   GET|POST|PUT|DELETE /api/projects`);
-      console.log(`              POST /api/projects/:id/submit-review`);
-      console.log(`              POST /api/projects/:id/approve-completion`);
-      console.log(`  课题管理:   GET|POST|PUT|DELETE /api/topics`);
-      console.log(`              POST /api/topics/:id/mark-goals-complete`);
-      console.log(`              POST /api/topics/:id/mark-goals-incomplete`);
-      console.log(`              PUT  /api/topics/:id/budgets`);
-      console.log(`  报销管理:   GET|POST|DELETE /api/expenses`);
-      console.log(`  预算调剂:   GET|POST /api/adjustments`);
-      console.log(`              GET  /api/adjustments/:id`);
-      console.log(`              POST /api/adjustments/:id/approve`);
-      console.log(`              POST /api/adjustments/:id/reject`);
-      console.log(`  统计分析:   GET /api/stats/overview`);
-      console.log(`              GET /api/stats/by-funding-source`);
-      console.log(`              GET /api/stats/by-pi`);
+      console.log(`📍 服务地址: http://localhost:${port}`);
+      console.log(`📊 健康检查: http://localhost:${port}/api/health`);
     });
   } catch (err) {
     console.error("启动失败:", err);
@@ -64,4 +48,8 @@ async function start() {
   }
 }
 
-start();
+if (require.main === module) {
+  startServer();
+}
+
+export default app;
