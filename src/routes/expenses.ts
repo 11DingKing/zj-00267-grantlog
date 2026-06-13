@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { runQuery, getQuery, allQuery } from "../database";
+import { runQuery, getQuery, allQuery, runInTransaction } from "../database";
 import {
   Expense,
   Topic,
@@ -80,52 +80,57 @@ router.post("/", async (req: Request, res: Response) => {
       });
     }
 
-    const topic = await getQuery<Topic>("SELECT * FROM topics WHERE id = ?", [
-      topic_id,
-    ]);
-    if (!topic) {
-      return res.status(404).json({ error: "课题不存在" });
-    }
+    const expense = await runInTransaction<Expense>(async () => {
+      const topic = await getQuery<Topic>("SELECT * FROM topics WHERE id = ?", [
+        topic_id,
+      ]);
+      if (!topic) {
+        const error: any = new Error("课题不存在");
+        error.statusCode = 404;
+        throw error;
+      }
 
-    const project = await getQuery<Project>(
-      "SELECT * FROM projects WHERE id = ?",
-      [topic.project_id],
-    );
-    if (project && project.status !== "in_research") {
-      return res.status(400).json({ error: "只能在在研项目下添加报销记录" });
-    }
+      const project = await getQuery<Project>(
+        "SELECT * FROM projects WHERE id = ?",
+        [topic.project_id],
+      );
+      if (project && project.status !== "in_research") {
+        const error: any = new Error("只能在在研项目下添加报销记录");
+        error.statusCode = 400;
+        throw error;
+      }
 
-    const budget = await getQuery<any>(
-      "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
-      [topic_id, category],
-    );
-
-    if (!budget) {
-      return res
-        .status(400)
-        .json({ error: `该课题下没有${category}科目的预算` });
-    }
-
-    const spentResult = await getQuery<any>(
-      "SELECT COALESCE(SUM(amount), 0) as spent FROM expenses WHERE budget_id = ?",
-      [budget.id],
-    );
-    const currentSpent = spentResult?.spent || 0;
-    const newSpent = currentSpent + amount;
-
-    if (newSpent > budget.budget_amount) {
-      const adjustments = await allQuery<any>(
-        `SELECT bai.direction, bai.amount, bai.budget_before, bai.budget_after, ba.reason, ba.created_at
-         FROM budget_adjustment_items bai
-         INNER JOIN budget_adjustments ba ON bai.adjustment_id = ba.id
-         WHERE bai.topic_id = ? AND bai.category = ? AND ba.status = 'approved'
-         ORDER BY ba.created_at DESC`,
+      const budget = await getQuery<any>(
+        "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
         [topic_id, category],
       );
 
-      return res.status(400).json({
-        error: "报销金额超出预算",
-        details: {
+      if (!budget) {
+        const error: any = new Error(`该课题下没有${category}科目的预算`);
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const spentResult = await getQuery<any>(
+        "SELECT COALESCE(SUM(amount), 0) as spent FROM expenses WHERE budget_id = ?",
+        [budget.id],
+      );
+      const currentSpent = spentResult?.spent || 0;
+      const newSpent = currentSpent + amount;
+
+      if (newSpent > budget.budget_amount) {
+        const adjustments = await allQuery<any>(
+          `SELECT bai.direction, bai.amount, bai.budget_before, bai.budget_after, ba.reason, ba.created_at
+           FROM budget_adjustment_items bai
+           INNER JOIN budget_adjustments ba ON bai.adjustment_id = ba.id
+           WHERE bai.topic_id = ? AND bai.category = ? AND ba.status = 'approved'
+           ORDER BY ba.created_at DESC`,
+          [topic_id, category],
+        );
+
+        const error: any = new Error("报销金额超出预算");
+        error.statusCode = 400;
+        error.details = {
           category,
           budget_amount: budget.budget_amount,
           current_spent: currentSpent,
@@ -143,24 +148,35 @@ router.post("/", async (req: Request, res: Response) => {
                   adjusted_at: a.created_at,
                 }))
               : undefined,
-        },
-      });
-    }
+        };
+        throw error;
+      }
 
-    const result = await runQuery<any>(
-      `INSERT INTO expenses (topic_id, budget_id, category, amount, description, expense_date)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [topic_id, budget.id, category, amount, description, expense_date],
-    );
+      const result = await runQuery<any>(
+        `INSERT INTO expenses (topic_id, budget_id, category, amount, description, expense_date)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [topic_id, budget.id, category, amount, description, expense_date],
+      );
 
-    const expense = await getQuery<Expense>(
-      "SELECT * FROM expenses WHERE id = ?",
-      [result.lastID],
-    );
+      const inserted = await getQuery<Expense>(
+        "SELECT * FROM expenses WHERE id = ?",
+        [result.lastID],
+      );
+      if (!inserted) {
+        throw new Error("创建报销记录失败");
+      }
+      return inserted;
+    });
+
     res.status(201).json(expense);
-  } catch (err) {
+  } catch (err: any) {
     console.error(err);
-    res.status(500).json({ error: "创建报销记录失败" });
+    const statusCode = err.statusCode || 500;
+    const response: any = { error: err.message || "创建报销记录失败" };
+    if (err.details) {
+      response.details = err.details;
+    }
+    res.status(statusCode).json(response);
   }
 });
 

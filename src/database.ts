@@ -140,3 +140,44 @@ export const allQuery = <T>(sql: string, params: any[] = []): Promise<T[]> => {
     });
   });
 };
+
+export const beginTransaction = (): Promise<void> => {
+  return new Promise((resolve, reject) => {
+    db.run("BEGIN IMMEDIATE", (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+};
+
+export const commitTransaction = (): Promise<void> => {
+  return new Promise((resolve, reject) => {
+    db.run("COMMIT", (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+};
+
+export const rollbackTransaction = (): Promise<void> => {
+  return new Promise((resolve, reject) => {
+    db.run("ROLLBACK", (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+};
+
+export const runInTransaction = async <T>(
+  fn: () => Promise<T>,
+): Promise<T> => {
+  await beginTransaction();
+  try {
+    const result = await fn();
+    await commitTransaction();
+    return result;
+  } catch (err) {
+    await rollbackTransaction();
+    throw err;
+  }
+};

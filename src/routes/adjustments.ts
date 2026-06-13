@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { runQuery, getQuery, allQuery } from "../database";
+import { runQuery, getQuery, allQuery, runInTransaction } from "../database";
 import {
   BudgetAdjustment,
   BudgetAdjustmentItem,
@@ -140,249 +140,317 @@ router.post("/", async (req: Request, res: Response) => {
           error: `无效的调剂方向: ${item.direction}，必须为 decrease 或 increase`,
         });
       }
+    }
 
-      const topic = await getQuery<Topic>("SELECT * FROM topics WHERE id = ?", [
-        item.topic_id,
-      ]);
-      if (!topic) {
-        return res
-          .status(400)
-          .json({ error: `课题ID ${item.topic_id} 不存在` });
-      }
+    const adjustment = await runInTransaction<BudgetAdjustmentDetail>(
+      async () => {
+        for (const item of items) {
+          const topic = await getQuery<Topic>(
+            "SELECT * FROM topics WHERE id = ?",
+            [item.topic_id],
+          );
+          if (!topic) {
+            const error: any = new Error(`课题ID ${item.topic_id} 不存在`);
+            error.statusCode = 400;
+            throw error;
+          }
 
-      const project = await getQuery<Project>(
-        "SELECT * FROM projects WHERE id = ?",
-        [topic.project_id],
-      );
-      if (project && project.status !== "in_research") {
-        return res.status(400).json({
-          error: `课题"${topic.name}"所属项目不在在研状态，无法发起调剂`,
-        });
-      }
+          const project = await getQuery<Project>(
+            "SELECT * FROM projects WHERE id = ?",
+            [topic.project_id],
+          );
+          if (project && project.status !== "in_research") {
+            const error: any = new Error(
+              `课题"${topic.name}"所属项目不在在研状态，无法发起调剂`,
+            );
+            error.statusCode = 400;
+            throw error;
+          }
 
-      const budget = await getQuery<any>(
-        "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
-        [item.topic_id, item.category],
-      );
-      if (!budget) {
-        return res.status(400).json({
-          error: `课题ID ${item.topic_id} 下没有"${item.category}"科目的预算`,
-        });
-      }
+          const budget = await getQuery<any>(
+            "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
+            [item.topic_id, item.category],
+          );
+          if (!budget) {
+            const error: any = new Error(
+              `课题ID ${item.topic_id} 下没有"${item.category}"科目的预算`,
+            );
+            error.statusCode = 400;
+            throw error;
+          }
 
-      if (item.direction === "decrease") {
-        const newBudget = budget.budget_amount - item.amount;
-        if (newBudget < 0) {
-          return res.status(400).json({
-            error: `课题ID ${item.topic_id} 的"${item.category}"科目调减后预算为负数`,
-            details: {
-              current_budget: budget.budget_amount,
-              decrease_amount: item.amount,
-            },
-          });
+          if (item.direction === "decrease") {
+            const newBudget = budget.budget_amount - item.amount;
+            if (newBudget < 0) {
+              const error: any = new Error(
+                `课题ID ${item.topic_id} 的"${item.category}"科目调减后预算为负数`,
+              );
+              error.statusCode = 400;
+              error.details = {
+                current_budget: budget.budget_amount,
+                decrease_amount: item.amount,
+              };
+              throw error;
+            }
+
+            const spentResult = await getQuery<any>(
+              "SELECT COALESCE(SUM(amount), 0) as spent FROM expenses WHERE budget_id = ?",
+              [budget.id],
+            );
+            const currentSpent = spentResult?.spent || 0;
+            if (newBudget < currentSpent) {
+              const error: any = new Error(
+                `课题ID ${item.topic_id} 的"${item.category}"科目已支出${currentSpent}元，调减后预算${newBudget}元不足以覆盖已支出金额`,
+              );
+              error.statusCode = 400;
+              error.details = {
+                current_budget: budget.budget_amount,
+                current_spent: currentSpent,
+                decrease_amount: item.amount,
+                budget_after: newBudget,
+              };
+              throw error;
+            }
+          }
         }
 
-        const spentResult = await getQuery<any>(
-          "SELECT COALESCE(SUM(amount), 0) as spent FROM expenses WHERE budget_id = ?",
-          [budget.id],
+        const adjustmentResult = await runQuery<any>(
+          `INSERT INTO budget_adjustments (reason, applicant) VALUES (?, ?)`,
+          [reason, applicant],
         );
-        const currentSpent = spentResult?.spent || 0;
-        if (newBudget < currentSpent) {
-          return res.status(400).json({
-            error: `课题ID ${item.topic_id} 的"${item.category}"科目已支出${currentSpent}元，调减后预算${newBudget}元不足以覆盖已支出金额`,
-            details: {
-              current_budget: budget.budget_amount,
-              current_spent: currentSpent,
-              decrease_amount: item.amount,
-              budget_after: newBudget,
-            },
-          });
+        const adjustmentId = adjustmentResult.lastID;
+
+        for (const item of items) {
+          const budget = await getQuery<any>(
+            "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
+            [item.topic_id, item.category],
+          );
+
+          const budgetBefore = budget.budget_amount;
+          const budgetAfter =
+            item.direction === "decrease"
+              ? budgetBefore - item.amount
+              : budgetBefore + item.amount;
+
+          await runQuery(
+            `INSERT INTO budget_adjustment_items (adjustment_id, topic_id, category, direction, amount, budget_before, budget_after)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [
+              adjustmentId,
+              item.topic_id,
+              item.category,
+              item.direction,
+              item.amount,
+              budgetBefore,
+              budgetAfter,
+            ],
+          );
         }
-      }
-    }
 
-    const adjustmentResult = await runQuery<any>(
-      `INSERT INTO budget_adjustments (reason, applicant) VALUES (?, ?)`,
-      [reason, applicant],
+        const inserted = await getAdjustmentWithItems(adjustmentId);
+        if (!inserted) {
+          throw new Error("创建调剂申请失败");
+        }
+        return inserted;
+      },
     );
-    const adjustmentId = adjustmentResult.lastID;
 
-    for (const item of items) {
-      const budget = await getQuery<any>(
-        "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
-        [item.topic_id, item.category],
-      );
-
-      const budgetBefore = budget.budget_amount;
-      const budgetAfter =
-        item.direction === "decrease"
-          ? budgetBefore - item.amount
-          : budgetBefore + item.amount;
-
-      await runQuery(
-        `INSERT INTO budget_adjustment_items (adjustment_id, topic_id, category, direction, amount, budget_before, budget_after)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          adjustmentId,
-          item.topic_id,
-          item.category,
-          item.direction,
-          item.amount,
-          budgetBefore,
-          budgetAfter,
-        ],
-      );
-    }
-
-    const adjustment = await getAdjustmentWithItems(adjustmentId);
     res.status(201).json(adjustment);
-  } catch (err) {
+  } catch (err: any) {
     console.error(err);
-    res.status(500).json({ error: "创建调剂申请失败" });
+    const statusCode = err.statusCode || 500;
+    const response: any = { error: err.message || "创建调剂申请失败" };
+    if (err.details) {
+      response.details = err.details;
+    }
+    res.status(statusCode).json(response);
   }
 });
 
 router.post("/:id/approve", async (req: Request, res: Response) => {
   try {
     const adjustmentId = parseInt(req.params.id);
-    const adjustment = await getQuery<BudgetAdjustment>(
-      "SELECT * FROM budget_adjustments WHERE id = ?",
-      [adjustmentId],
-    );
 
-    if (!adjustment) {
-      return res.status(404).json({ error: "调剂申请不存在" });
-    }
+    const updatedAdjustment = await runInTransaction<BudgetAdjustmentDetail>(
+      async () => {
+        const adjustment = await getQuery<BudgetAdjustment>(
+          "SELECT * FROM budget_adjustments WHERE id = ?",
+          [adjustmentId],
+        );
 
-    if (adjustment.status !== "pending") {
-      return res.status(400).json({
-        error: `调剂申请当前状态为"${adjustment.status}"，只有待审批状态才能审批`,
-      });
-    }
-
-    const items = await allQuery<BudgetAdjustmentItem>(
-      "SELECT * FROM budget_adjustment_items WHERE adjustment_id = ?",
-      [adjustmentId],
-    );
-
-    const affectedProjectIds = new Set<number>();
-
-    for (const item of items) {
-      const currentBudget = await getQuery<any>(
-        "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
-        [item.topic_id, item.category],
-      );
-
-      if (!currentBudget) {
-        return res.status(400).json({
-          error: `课题ID ${item.topic_id} 的"${item.category}"科目预算已不存在，无法完成调剂`,
-        });
-      }
-
-      if (currentBudget.budget_amount !== item.budget_before) {
-        return res.status(400).json({
-          error: `课题ID ${item.topic_id} 的"${item.category}"科目预算已变更（申请时: ${item.budget_before}，当前: ${currentBudget.budget_amount}），请重新提交调剂申请`,
-          details: {
-            topic_id: item.topic_id,
-            category: item.category,
-            expected: item.budget_before,
-            actual: currentBudget.budget_amount,
-          },
-        });
-      }
-
-      const newBudget =
-        item.direction === "decrease"
-          ? currentBudget.budget_amount - item.amount
-          : currentBudget.budget_amount + item.amount;
-
-      if (newBudget < 0) {
-        return res.status(400).json({
-          error: `课题ID ${item.topic_id} 的"${item.category}"科目调减后预算为负数，审批拒绝`,
-        });
-      }
-
-      const spentResult = await getQuery<any>(
-        "SELECT COALESCE(SUM(amount), 0) as spent FROM expenses WHERE budget_id = ?",
-        [currentBudget.id],
-      );
-      const currentSpent = spentResult?.spent || 0;
-
-      if (newBudget < currentSpent) {
-        return res.status(400).json({
-          error: `课题ID ${item.topic_id} 的"${item.category}"科目已支出${currentSpent}元，调整后预算${newBudget}元不足以覆盖已支出金额，审批拒绝`,
-          details: {
-            topic_id: item.topic_id,
-            category: item.category,
-            current_spent: currentSpent,
-            new_budget: newBudget,
-            overrun: currentSpent - newBudget,
-          },
-        });
-      }
-
-      const topic = await getQuery<Topic>("SELECT * FROM topics WHERE id = ?", [
-        item.topic_id,
-      ]);
-      if (topic) {
-        affectedProjectIds.add(topic.project_id);
-      }
-    }
-
-    for (const projectId of affectedProjectIds) {
-      const project = await getQuery<Project>(
-        "SELECT * FROM projects WHERE id = ?",
-        [projectId],
-      );
-      if (project) {
-        const allocatedAfterAdjustment =
-          await getProjectAllocatedBudget(projectId);
-        if (allocatedAfterAdjustment > project.total_budget) {
-          return res.status(400).json({
-            error: `调剂后项目"${project.name}"的课题分配总额将超过项目总经费，审批拒绝`,
-            details: {
-              project_id: projectId,
-              project_total_budget: project.total_budget,
-              allocated_after_adjustment: allocatedAfterAdjustment,
-              overrun: allocatedAfterAdjustment - project.total_budget,
-            },
-          });
+        if (!adjustment) {
+          const error: any = new Error("调剂申请不存在");
+          error.statusCode = 404;
+          throw error;
         }
-      }
-    }
 
-    for (const item of items) {
-      const currentBudget = await getQuery<any>(
-        "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
-        [item.topic_id, item.category],
-      );
+        if (adjustment.status !== "pending") {
+          const error: any = new Error(
+            `调剂申请当前状态为"${adjustment.status}"，只有待审批状态才能审批`,
+          );
+          error.statusCode = 400;
+          throw error;
+        }
 
-      const newBudget =
-        item.direction === "decrease"
-          ? currentBudget.budget_amount - item.amount
-          : currentBudget.budget_amount + item.amount;
+        const items = await allQuery<BudgetAdjustmentItem>(
+          "SELECT * FROM budget_adjustment_items WHERE adjustment_id = ?",
+          [adjustmentId],
+        );
 
-      await runQuery("UPDATE budgets SET budget_amount = ? WHERE id = ?", [
-        newBudget,
-        currentBudget.id,
-      ]);
+        const affectedProjectIds = new Set<number>();
 
-      await runQuery(
-        "UPDATE budget_adjustment_items SET budget_before = ?, budget_after = ? WHERE id = ?",
-        [currentBudget.budget_amount, newBudget, item.id],
-      );
-    }
+        for (const item of items) {
+          const currentBudget = await getQuery<any>(
+            "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
+            [item.topic_id, item.category],
+          );
 
-    await runQuery(
-      "UPDATE budget_adjustments SET status = 'approved', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-      [adjustmentId],
+          if (!currentBudget) {
+            const error: any = new Error(
+              `课题ID ${item.topic_id} 的"${item.category}"科目预算已不存在，无法完成调剂`,
+            );
+            error.statusCode = 400;
+            throw error;
+          }
+
+          if (currentBudget.budget_amount !== item.budget_before) {
+            const error: any = new Error(
+              `课题ID ${item.topic_id} 的"${item.category}"科目预算已变更（申请时: ${item.budget_before}，当前: ${currentBudget.budget_amount}），请重新提交调剂申请`,
+            );
+            error.statusCode = 400;
+            error.details = {
+              topic_id: item.topic_id,
+              category: item.category,
+              expected: item.budget_before,
+              actual: currentBudget.budget_amount,
+            };
+            throw error;
+          }
+
+          const newBudget =
+            item.direction === "decrease"
+              ? currentBudget.budget_amount - item.amount
+              : currentBudget.budget_amount + item.amount;
+
+          if (newBudget < 0) {
+            const error: any = new Error(
+              `课题ID ${item.topic_id} 的"${item.category}"科目调减后预算为负数，审批拒绝`,
+            );
+            error.statusCode = 400;
+            throw error;
+          }
+
+          const spentResult = await getQuery<any>(
+            "SELECT COALESCE(SUM(amount), 0) as spent FROM expenses WHERE budget_id = ?",
+            [currentBudget.id],
+          );
+          const currentSpent = spentResult?.spent || 0;
+
+          if (newBudget < currentSpent) {
+            const error: any = new Error(
+              `课题ID ${item.topic_id} 的"${item.category}"科目已支出${currentSpent}元，调整后预算${newBudget}元不足以覆盖已支出金额，审批拒绝`,
+            );
+            error.statusCode = 400;
+            error.details = {
+              topic_id: item.topic_id,
+              category: item.category,
+              current_spent: currentSpent,
+              new_budget: newBudget,
+              overrun: currentSpent - newBudget,
+            };
+            throw error;
+          }
+
+          const topic = await getQuery<Topic>(
+            "SELECT * FROM topics WHERE id = ?",
+            [item.topic_id],
+          );
+          if (topic) {
+            affectedProjectIds.add(topic.project_id);
+          }
+        }
+
+        for (const projectId of affectedProjectIds) {
+          const project = await getQuery<Project>(
+            "SELECT * FROM projects WHERE id = ?",
+            [projectId],
+          );
+          if (project) {
+            let allocatedAfterAdjustment =
+              await getProjectAllocatedBudget(projectId);
+            for (const item of items) {
+              const topic = await getQuery<Topic>(
+                "SELECT * FROM topics WHERE id = ?",
+                [item.topic_id],
+              );
+              if (topic && topic.project_id === projectId) {
+                if (item.direction === "decrease") {
+                  allocatedAfterAdjustment -= item.amount;
+                } else {
+                  allocatedAfterAdjustment += item.amount;
+                }
+              }
+            }
+            if (allocatedAfterAdjustment > project.total_budget) {
+              const error: any = new Error(
+                `调剂后项目"${project.name}"的课题分配总额将超过项目总经费，审批拒绝`,
+              );
+              error.statusCode = 400;
+              error.details = {
+                project_id: projectId,
+                project_total_budget: project.total_budget,
+                allocated_after_adjustment: allocatedAfterAdjustment,
+                overrun: allocatedAfterAdjustment - project.total_budget,
+              };
+              throw error;
+            }
+          }
+        }
+
+        for (const item of items) {
+          const currentBudget = await getQuery<any>(
+            "SELECT * FROM budgets WHERE topic_id = ? AND category = ?",
+            [item.topic_id, item.category],
+          );
+
+          const newBudget =
+            item.direction === "decrease"
+              ? currentBudget.budget_amount - item.amount
+              : currentBudget.budget_amount + item.amount;
+
+          await runQuery("UPDATE budgets SET budget_amount = ? WHERE id = ?", [
+            newBudget,
+            currentBudget.id,
+          ]);
+
+          await runQuery(
+            "UPDATE budget_adjustment_items SET budget_before = ?, budget_after = ? WHERE id = ?",
+            [currentBudget.budget_amount, newBudget, item.id],
+          );
+        }
+
+        await runQuery(
+          "UPDATE budget_adjustments SET status = 'approved', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+          [adjustmentId],
+        );
+
+        const updated = await getAdjustmentWithItems(adjustmentId);
+        if (!updated) {
+          throw new Error("审批调剂申请失败");
+        }
+        return updated;
+      },
     );
 
-    const updatedAdjustment = await getAdjustmentWithItems(adjustmentId);
     res.json(updatedAdjustment);
-  } catch (err) {
+  } catch (err: any) {
     console.error(err);
-    res.status(500).json({ error: "审批调剂申请失败" });
+    const statusCode = err.statusCode || 500;
+    const response: any = { error: err.message || "审批调剂申请失败" };
+    if (err.details) {
+      response.details = err.details;
+    }
+    res.status(statusCode).json(response);
   }
 });
 

@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { runQuery, getQuery, allQuery } from "../database";
+import { runQuery, getQuery, allQuery, runInTransaction } from "../database";
 import {
   Project,
   ProjectDetail,
@@ -196,115 +196,157 @@ router.put("/:id", async (req: Request, res: Response) => {
     } = req.body as CreateProjectRequest;
     const projectId = parseInt(req.params.id);
 
-    const existing = await getQuery<Project>(
-      "SELECT * FROM projects WHERE id = ?",
-      [projectId],
-    );
-    if (!existing) {
-      return res.status(404).json({ error: "项目不存在" });
-    }
-
     if (start_year && end_year && start_year > end_year) {
       return res.status(400).json({ error: "起始年份不能大于结束年份" });
     }
 
-    let newTotalBudget = existing.total_budget;
-    if (total_budget !== undefined && total_budget !== null) {
-      if (typeof total_budget !== "number" || total_budget < 0) {
-        return res.status(400).json({ error: "项目总经费必须是非负数字" });
+    if (
+      total_budget !== undefined &&
+      total_budget !== null &&
+      (typeof total_budget !== "number" || total_budget < 0)
+    ) {
+      return res.status(400).json({ error: "项目总经费必须是非负数字" });
+    }
+
+    const project = await runInTransaction<Project>(async () => {
+      const existing = await getQuery<Project>(
+        "SELECT * FROM projects WHERE id = ?",
+        [projectId],
+      );
+      if (!existing) {
+        const error: any = new Error("项目不存在");
+        error.statusCode = 404;
+        throw error;
       }
-      const allocatedBudget = await getProjectAllocatedBudget(projectId);
-      if (total_budget < allocatedBudget) {
-        return res.status(400).json({
-          error: `项目总经费不能低于已分配给课题的预算总额`,
-          details: {
+
+      let newTotalBudget = existing.total_budget;
+      if (total_budget !== undefined && total_budget !== null) {
+        const allocatedBudget = await getProjectAllocatedBudget(projectId);
+        if (total_budget < allocatedBudget) {
+          const error: any = new Error(
+            `项目总经费不能低于已分配给课题的预算总额`,
+          );
+          error.statusCode = 400;
+          error.details = {
             current_total_budget: existing.total_budget,
             allocated_budget: allocatedBudget,
             requested_total_budget: total_budget,
-          },
-        });
+          };
+          throw error;
+        }
+        newTotalBudget = total_budget;
       }
-      newTotalBudget = total_budget;
-    }
 
-    await runQuery(
-      `UPDATE projects SET
-        name = COALESCE(?, name),
-        funding_source = COALESCE(?, funding_source),
-        principal_investigator = COALESCE(?, principal_investigator),
-        start_year = COALESCE(?, start_year),
-        end_year = COALESCE(?, end_year),
-        total_budget = ?,
-        updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [
-        name,
-        funding_source,
-        principal_investigator,
-        start_year,
-        end_year,
-        newTotalBudget,
-        projectId,
-      ],
-    );
+      await runQuery(
+        `UPDATE projects SET
+          name = COALESCE(?, name),
+          funding_source = COALESCE(?, funding_source),
+          principal_investigator = COALESCE(?, principal_investigator),
+          start_year = COALESCE(?, start_year),
+          end_year = COALESCE(?, end_year),
+          total_budget = ?,
+          updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [
+          name,
+          funding_source,
+          principal_investigator,
+          start_year,
+          end_year,
+          newTotalBudget,
+          projectId,
+        ],
+      );
 
-    const project = await getQuery<Project>(
-      "SELECT * FROM projects WHERE id = ?",
-      [projectId],
-    );
+      const updated = await getQuery<Project>(
+        "SELECT * FROM projects WHERE id = ?",
+        [projectId],
+      );
+      if (!updated) {
+        throw new Error("更新项目失败");
+      }
+      return updated;
+    });
+
     res.json(project);
-  } catch (err) {
+  } catch (err: any) {
     console.error(err);
-    res.status(500).json({ error: "更新项目失败" });
+    const statusCode = err.statusCode || 500;
+    const response: any = { error: err.message || "更新项目失败" };
+    if (err.details) {
+      response.details = err.details;
+    }
+    res.status(statusCode).json(response);
   }
 });
 
 router.post("/:id/submit-review", async (req: Request, res: Response) => {
   try {
     const projectId = parseInt(req.params.id);
-    const project = await getProjectWithDetails(projectId);
 
-    if (!project) {
-      return res.status(404).json({ error: "项目不存在" });
-    }
+    const updatedProject = await runInTransaction<ProjectDetail>(async () => {
+      const project = await getProjectWithDetails(projectId);
 
-    if (project.status !== "in_research") {
-      return res.status(400).json({ error: "只有在研项目才能提交结题待审" });
-    }
+      if (!project) {
+        const error: any = new Error("项目不存在");
+        error.statusCode = 404;
+        throw error;
+      }
 
-    if (project.topics.length === 0) {
-      return res.status(400).json({ error: "项目下没有课题，无法提交结题" });
-    }
+      if (project.status !== "in_research") {
+        const error: any = new Error("只有在研项目才能提交结题待审");
+        error.statusCode = 400;
+        throw error;
+      }
 
-    const incompleteTopics = project.topics.filter(
-      (t) => t.goals_completed === 0,
-    );
-    if (incompleteTopics.length > 0) {
-      return res.status(400).json({
-        error: "存在未完成阶段目标的课题",
-        incomplete_topics: incompleteTopics.map((t) => ({
+      if (project.topics.length === 0) {
+        const error: any = new Error("项目下没有课题，无法提交结题");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const incompleteTopics = project.topics.filter(
+        (t) => t.goals_completed === 0,
+      );
+      if (incompleteTopics.length > 0) {
+        const error: any = new Error("存在未完成阶段目标的课题");
+        error.statusCode = 400;
+        error.incomplete_topics = incompleteTopics.map((t) => ({
           id: t.id,
           name: t.name,
-        })),
-      });
-    }
+        }));
+        throw error;
+      }
 
-    if (project.budget_execution_rate < REQUIRED_EXECUTION_RATE) {
-      return res.status(400).json({
-        error: `经费执行率不足${(REQUIRED_EXECUTION_RATE * 100).toFixed(0)}%，当前为${(project.budget_execution_rate * 100).toFixed(2)}%`,
-      });
-    }
+      if (project.budget_execution_rate < REQUIRED_EXECUTION_RATE) {
+        const error: any = new Error(
+          `经费执行率不足${(REQUIRED_EXECUTION_RATE * 100).toFixed(0)}%，当前为${(project.budget_execution_rate * 100).toFixed(2)}%`,
+        );
+        error.statusCode = 400;
+        throw error;
+      }
 
-    await runQuery(
-      "UPDATE projects SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-      ["pending_review", projectId],
-    );
+      await runQuery(
+        "UPDATE projects SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        ["pending_review", projectId],
+      );
 
-    const updatedProject = await getProjectWithDetails(projectId);
+      const updated = await getProjectWithDetails(projectId);
+      if (!updated) {
+        throw new Error("提交结题待审失败");
+      }
+      return updated;
+    });
+
     res.json(updatedProject);
-  } catch (err) {
+  } catch (err: any) {
     console.error(err);
-    res.status(500).json({ error: "提交结题待审失败" });
+    const statusCode = err.statusCode || 500;
+    const response: any = { error: err.message || "提交结题待审失败" };
+    if (err.incomplete_topics) {
+      response.incomplete_topics = err.incomplete_topics;
+    }
+    res.status(statusCode).json(response);
   }
 });
 
